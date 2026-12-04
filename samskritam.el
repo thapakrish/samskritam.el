@@ -44,6 +44,7 @@
 (require 'transient)
 (require 'custom)
 (require 'subr-x)
+(require 'ucs-normalize)
 
 (defvar samskritam-mode nil
   "Toggle `samskritam-mode'.")
@@ -706,6 +707,180 @@ Return to the original buffer and position."
                                  (message "Navigation keys: n/p (next/prev), j (jump), f/u (fold/unfold), t (toggle), SPC/DEL (next/prev)")))
     map)
   "Keymap for dictionary buffers with navigation shortcuts.")
+
+(defconst samskritam--devanagari-independent-vowels
+  '((?अ . "a") (?आ . "ā") (?इ . "i") (?ई . "ī")
+    (?उ . "u") (?ऊ . "ū") (?ऋ . "ṛ") (?ॠ . "ṝ")
+    (?ऌ . "ḷ") (?ॡ . "ḹ") (?ए . "e") (?ऐ . "ai")
+    (?ओ . "o") (?औ . "au"))
+  "Devanagari independent vowels and their IAST equivalents.")
+
+(defconst samskritam--devanagari-vowel-signs
+  '((?ा . "ā") (?ि . "i") (?ी . "ī") (?ु . "u")
+    (?ू . "ū") (?ृ . "ṛ") (?ॄ . "ṝ") (?ॢ . "ḷ")
+    (?ॣ . "ḹ") (?े . "e") (?ै . "ai") (?ो . "o")
+    (?ौ . "au"))
+  "Devanagari vowel signs and their IAST equivalents.")
+
+(defconst samskritam--devanagari-consonants
+  '((?क . "k") (?ख . "kh") (?ग . "g") (?घ . "gh") (?ङ . "ṅ")
+    (?च . "c") (?छ . "ch") (?ज . "j") (?झ . "jh") (?ञ . "ñ")
+    (?ट . "ṭ") (?ठ . "ṭh") (?ड . "ḍ") (?ढ . "ḍh") (?ण . "ṇ")
+    (?त . "t") (?थ . "th") (?द . "d") (?ध . "dh") (?न . "n")
+    (?प . "p") (?फ . "ph") (?ब . "b") (?भ . "bh") (?म . "m")
+    (?य . "y") (?र . "r") (?ल . "l") (?व . "v")
+    (?श . "ś") (?ष . "ṣ") (?स . "s") (?ह . "h")
+    (?क़ . "q") (?ख़ . "ḵh") (?ग़ . "ġ") (?ज़ . "z")
+    (?ड़ . "ṛ") (?ढ़ . "ṛh") (?फ़ . "f") (?य़ . "ẏ"))
+  "Devanagari consonants and their IAST equivalents.")
+
+(defconst samskritam--devanagari-other-signs
+  '((?ं . "ṃ") (?ः . "ḥ") (?ँ . "m̐") (?ऽ . "’")
+    (?। . ".") (?॥ . "..") (?ॐ . "oṃ")
+    (?० . "0") (?१ . "1") (?२ . "2") (?३ . "3") (?४ . "4")
+    (?५ . "5") (?६ . "6") (?७ . "7") (?८ . "8") (?९ . "9"))
+  "Other Devanagari signs and their Roman equivalents.")
+
+(defconst samskritam--iast-vowels
+  '(("ai" "ऐ" "ै") ("au" "औ" "ौ")
+    ("ā" "आ" "ा") ("ī" "ई" "ी") ("ū" "ऊ" "ू")
+    ("ṝ" "ॠ" "ॄ") ("ḹ" "ॡ" "ॣ")
+    ("a" "अ" "") ("i" "इ" "ि") ("u" "उ" "ु")
+    ("ṛ" "ऋ" "ृ") ("ḷ" "ऌ" "ॢ")
+    ("e" "ए" "े") ("o" "ओ" "ो"))
+  "IAST vowels with independent and dependent Devanagari forms.")
+
+(defconst samskritam--iast-consonants
+  '(("ṭh" . "ठ") ("ḍh" . "ढ")
+    ("kh" . "ख") ("gh" . "घ") ("ch" . "छ") ("jh" . "झ")
+    ("th" . "थ") ("dh" . "ध") ("ph" . "फ") ("bh" . "भ")
+    ("k" . "क") ("g" . "ग") ("ṅ" . "ङ")
+    ("c" . "च") ("j" . "ज") ("ñ" . "ञ")
+    ("ṭ" . "ट") ("ḍ" . "ड") ("ṇ" . "ण")
+    ("t" . "त") ("d" . "द") ("n" . "न")
+    ("p" . "प") ("b" . "ब") ("m" . "म")
+    ("y" . "य") ("r" . "र") ("l" . "ल") ("v" . "व")
+    ("ś" . "श") ("ṣ" . "ष") ("s" . "स") ("h" . "ह"))
+  "IAST consonants and their Devanagari forms, longest first.")
+
+(defun samskritam--devanagari-p (text)
+  "Return non-nil when TEXT contains a Devanagari character."
+  (and (stringp text) (string-match-p "[ऀ-ॿ]" text)))
+
+(defun samskritam--devanagari-to-iast (text)
+  "Transliterate Devanagari TEXT to IAST for DharmaMitra."
+  (let ((result "") pending-consonant)
+    (dolist (character (string-to-list text))
+      (let ((consonant (alist-get character
+                                  samskritam--devanagari-consonants))
+            (vowel (alist-get character
+                              samskritam--devanagari-independent-vowels))
+            (vowel-sign (alist-get character
+                                   samskritam--devanagari-vowel-signs))
+            (other (alist-get character samskritam--devanagari-other-signs)))
+        (cond
+         (consonant
+          (when pending-consonant
+            (setq result (concat result "a")))
+          (setq result (concat result consonant)
+                pending-consonant t))
+         (vowel-sign
+          (setq result (concat result vowel-sign)
+                pending-consonant nil))
+         ((eq character ?्)
+          (setq pending-consonant nil))
+         ((eq character ?़)
+          ;; Precomposed nukta consonants are handled above.  Keep a
+          ;; decomposed nukta from introducing an inherent vowel.
+          nil)
+         (vowel
+          (when pending-consonant
+            (setq result (concat result "a")))
+          (setq result (concat result vowel)
+                pending-consonant nil))
+         (other
+          (when pending-consonant
+            (setq result (concat result "a")
+                  pending-consonant nil))
+          (setq result (concat result other)))
+         (t
+          (when pending-consonant
+            (setq result (concat result "a")
+                  pending-consonant nil))
+          (setq result (concat result (char-to-string character)))))))
+    (when pending-consonant
+      (setq result (concat result "a")))
+    result))
+
+(defun samskritam--iast-unit-at (text position table)
+  "Return the entry in TABLE matching TEXT at POSITION."
+  (seq-find
+   (lambda (entry)
+     (let ((end (+ position (length (car entry)))))
+       (and (<= end (length text))
+            (string= (car entry) (substring text position end)))))
+   table))
+
+(defun samskritam--iast-to-devanagari (text)
+  "Transliterate IAST TEXT to Devanagari."
+  (setq text (ucs-normalize-NFC-string text))
+  (let ((position 0) (result "") pending-consonant)
+    (while (< position (length text))
+      (let* ((vowel (samskritam--iast-unit-at
+                     text position samskritam--iast-vowels))
+             (consonant (unless (string-prefix-p "m̐" (substring text position))
+                          (samskritam--iast-unit-at
+                           text position samskritam--iast-consonants)))
+             (remaining (substring text position)))
+        (cond
+         (vowel
+          (setq result
+                (concat result
+                        (if pending-consonant
+                            (nth 2 vowel)
+                          (nth 1 vowel)))
+                pending-consonant nil
+                position (+ position (length (car vowel)))))
+         (consonant
+          (when pending-consonant
+            (setq result (concat result "्")))
+          (setq result (concat result (cdr consonant))
+                pending-consonant t
+                position (+ position (length (car consonant)))))
+         ((string-prefix-p "m̐" remaining)
+          (when pending-consonant
+            (setq result (concat result "्")
+                  pending-consonant nil))
+          (setq result (concat result "ँ")
+                position (+ position 2)))
+         ((memq (aref text position) '(?ṃ ?ṁ))
+          (when pending-consonant
+            (setq result (concat result "्")
+                  pending-consonant nil))
+          (setq result (concat result "ं")
+                position (1+ position)))
+         ((eq (aref text position) ?ḥ)
+          (when pending-consonant
+            (setq result (concat result "्")
+                  pending-consonant nil))
+          (setq result (concat result "ः")
+                position (1+ position)))
+         ((memq (aref text position) '(?' ?’))
+          (when pending-consonant
+            (setq result (concat result "्")
+                  pending-consonant nil))
+          (setq result (concat result "ऽ")
+                position (1+ position)))
+         (t
+          (when pending-consonant
+            (setq result (concat result "्")
+                  pending-consonant nil))
+          (setq result
+                (concat result (char-to-string (aref text position)))
+                position (1+ position))))))
+    (when pending-consonant
+      (setq result (concat result "्")))
+    result))
 
 (defun samskritam--set-default-dictionary-action ()
   "Prompt for and set the default dictionary."

@@ -182,6 +182,23 @@
                    '("rama" "sita")))
     (should-not (string-match-p ";;;;;;;;;;;;;;;" (buffer-string)))))
 
+(ert-deftest samskritam-transliterates-devanagari-to-iast ()
+  (should (equal (samskritam--devanagari-to-iast
+                  "रामो वनं गच्छति।")
+                 "rāmo vanaṃ gacchati."))
+  (should (equal (samskritam--devanagari-to-iast
+                  "संस्कृतम् कृष्णः ज्ञानम् श्रीः")
+                 "saṃskṛtam kṛṣṇaḥ jñānam śrīḥ")))
+
+(ert-deftest samskritam-transliterates-iast-to-devanagari ()
+  (should (equal (samskritam--iast-to-devanagari "am̐") "अँ"))
+  (should (equal (samskritam--iast-to-devanagari
+                  "rāmaḥ vanam gacchati")
+                 "रामः वनम् गच्छति"))
+  (should (equal (samskritam--iast-to-devanagari
+                  "saṃskṛtam kṛṣṇa jñāna śrī")
+                 "संस्कृतम् कृष्ण ज्ञान श्री")))
+
 (ert-deftest samskritam-save-settings-persists-exposed-values ()
   (let ((samskritam-default-dictionary "MW")
         (samskritam-keymap-prefix "C-c C-s")
