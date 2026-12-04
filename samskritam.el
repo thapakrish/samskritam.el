@@ -2,7 +2,7 @@
 
 ;; Copyright (C) 2022 Krishna Thapa
 
-;; Description: Sanskrit dictionaries, translation, and input
+;; Description: Sanskrit dictionaries, grammar, translation, and input
 ;; Author: Krishna Thapa <thapakrish@gmail.com>
 ;; URL: https://github.com/thapakrish/samskritam
 ;; Version: 0.3.0
@@ -28,14 +28,18 @@
 ;;
 ;; This package uses:
 ;; Sends requests to https://ambuda.org/ for dictionary definitions and
-;; optionally uses the google-translate package for translations.
+;; https://dharmamitra.org/ for optional grammar analysis.  It optionally
+;; uses the google-translate package for translations.
 ;; Add Vedic characters to devanagari-inscript
 ;;
 ;;; Code:
 
 
 (require 'cl-lib)
+(require 'browse-url)
+(require 'button)
 (require 'dom)
+(require 'json)
 (require 'thingatpt)
 (require 'url-http)
 (require 'url-parse)
@@ -110,6 +114,39 @@ Setting this to nil removes it from the mode-line."
 The value must be a language code understood by google-translate, such
 as `en' for English or `ne' for Nepali."
   :type 'string
+  :group 'samskritam)
+
+(defcustom samskritam-dharmamitra-endpoint
+  "https://dharmamitra.org/api-tagging/tagging-parsed/"
+  "DharmaMitra endpoint used for Sanskrit grammar analysis."
+  :type 'string
+  :group 'samskritam)
+
+(defcustom samskritam-dharmamitra-grammar-style "western"
+  "Grammar terminology requested from DharmaMitra.
+Choose `western' for terms such as nominative and singular, or `indic'
+for traditional Indian grammatical terminology."
+  :type '(choice (const "western")
+                 (const "indic"))
+  :group 'samskritam)
+
+(defcustom samskritam-dharmamitra-timeout 30
+  "Maximum number of seconds to wait for a DharmaMitra response."
+  :type 'integer
+  :group 'samskritam)
+
+(defcustom samskritam-dharmamitra-confirm-before-send t
+  "Whether to confirm before first sending text to DharmaMitra.
+Confirmation is requested once per Emacs session.  Customize this to nil
+to send analysis requests without prompting."
+  :type 'boolean
+  :group 'samskritam)
+
+(defcustom samskritam-dharmamitra-max-characters 2000
+  "Maximum number of characters accepted for one grammar request.
+Set this to nil to disable the limit."
+  :type '(choice (const :tag "No limit" nil)
+                 integer)
   :group 'samskritam)
 
 
@@ -708,6 +745,9 @@ Return to the original buffer and position."
     map)
   "Keymap for dictionary buffers with navigation shortcuts.")
 
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;; Grammar Analysis ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
 (defconst samskritam--devanagari-independent-vowels
   '((?अ . "a") (?आ . "ā") (?इ . "i") (?ई . "ī")
     (?उ . "u") (?ऊ . "ū") (?ऋ . "ṛ") (?ॠ . "ṝ")
@@ -882,6 +922,636 @@ Return to the original buffer and position."
       (setq result (concat result "्")))
     result))
 
+(defface samskritam-analysis-form-face
+  '((t :inherit font-lock-function-name-face :weight bold))
+  "Face used for analyzed Sanskrit forms."
+  :group 'samskritam)
+
+(defface samskritam-analysis-lemma-face
+  '((t :inherit font-lock-keyword-face))
+  "Face used for lemmas in grammar analysis buffers."
+  :group 'samskritam)
+
+(defface samskritam-analysis-tag-face
+  '((t :inherit font-lock-type-face))
+  "Face used for grammatical tags in analysis buffers."
+  :group 'samskritam)
+
+(defvar samskritam--dharmamitra-session-approved nil
+  "Non-nil after the user approves DharmaMitra requests this session.")
+
+(defvar samskritam--analysis-cache (make-hash-table :test #'equal)
+  "Session cache of normalized DharmaMitra grammar responses.")
+
+(defvar-local samskritam-analysis-source-text nil
+  "Source text represented by the current grammar analysis buffer.")
+
+(defvar-local samskritam-analysis-source-marker nil
+  "Marker pointing to the source of the current grammar analysis.")
+
+(defvar-local samskritam-analysis-data nil
+  "Normalized response displayed in the current grammar analysis buffer.")
+
+(defvar-local samskritam--analysis-cache-key nil
+  "Cache key for the current grammar analysis request.")
+
+(defvar-local samskritam--analysis-request-buffer nil
+  "Live URL retrieval buffer for the current grammar request.")
+
+(defvar-local samskritam--analysis-timeout-timer nil
+  "Timeout timer for the current grammar request.")
+
+(defun samskritam--analysis-cache-key (text)
+  "Return the cache key for analysis of TEXT."
+  (list samskritam-dharmamitra-endpoint
+        samskritam-dharmamitra-grammar-style
+        text))
+
+(defun samskritam--sentence-at-point ()
+  "Return the sentence around point, recognizing Sanskrit punctuation."
+  (let ((origin (point)) start end)
+    (save-excursion
+      (setq start
+            (progn
+              (if (re-search-backward "[.!?।॥\n]" nil t)
+                  (goto-char (match-end 0))
+                (goto-char (point-min)))
+              (skip-chars-forward " \t\n")
+              (point)))
+      (goto-char origin)
+      (setq end
+            (if (re-search-forward "[.!?।॥\n]" nil t)
+                (point)
+              (point-max))))
+    (let ((text (string-trim
+                 (buffer-substring-no-properties start end))))
+      (unless (string-empty-p text)
+        text))))
+
+(defun samskritam--analysis-text-at-point ()
+  "Return an active region, PDF selection, or sentence around point."
+  (cond
+   ((eq major-mode 'pdf-view-mode)
+    (car (pdf-view-active-region-text)))
+   ((use-region-p)
+    (buffer-substring-no-properties (region-beginning) (region-end)))
+   (t
+    (samskritam--sentence-at-point))))
+
+(defun samskritam--confirm-dharmamitra-request ()
+  "Confirm external text submission to DharmaMitra when configured."
+  (when (and samskritam-dharmamitra-confirm-before-send
+             (not samskritam--dharmamitra-session-approved))
+    (unless (yes-or-no-p
+             "Send this Sanskrit text to dharmamitra.org for analysis? ")
+      (user-error "DharmaMitra analysis canceled"))
+    (setq samskritam--dharmamitra-session-approved t)))
+
+(defun samskritam--normalize-dharmamitra-response (response &optional script)
+  "Normalize a parsed DharmaMitra RESPONSE for Samskritam buffers.
+When SCRIPT is `devanagari', transliterate forms and lemmas for display."
+  (unless (listp response)
+    (error "DharmaMitra returned an unexpected response"))
+  (let (sentences tokens notices)
+    (dolist (sentence response)
+      (let ((sentence-text (alist-get 'sentence sentence))
+            (analysis (alist-get 'grammatical_analysis sentence))
+            (notice (alist-get 'notice sentence)))
+        (when (stringp sentence-text)
+          (push sentence-text sentences))
+        (when (and (stringp notice) (not (string-empty-p notice)))
+          (push notice notices))
+        (dolist (item analysis)
+          (let ((api-form (or (alist-get 'unsandhied item) ""))
+                (api-lemma (or (alist-get 'lemma item) ""))
+                sources)
+            (dolist (meaning (alist-get 'meanings item))
+              (let ((source (alist-get 'source meaning))
+                    (url (alist-get 'page_link meaning)))
+                (when (or (and (stringp source) (not (string-empty-p source)))
+                          (and (stringp url) (not (string-empty-p url))))
+                  (push (list :source source :url url) sources))))
+            (push (list :form
+                        (if (eq script 'devanagari)
+                            (samskritam--iast-to-devanagari api-form)
+                          api-form)
+                        :lemma
+                        (if (eq script 'devanagari)
+                            (samskritam--iast-to-devanagari api-lemma)
+                          api-lemma)
+                        :api-form api-form
+                        :api-lemma api-lemma
+                        :tag (or (alist-get 'tag item) "")
+                        :sources (nreverse sources))
+                  tokens)))))
+    (unless tokens
+      (error "DharmaMitra returned no grammatical analysis"))
+    (list :sentences (nreverse sentences)
+          :tokens (nreverse tokens)
+          :notices (nreverse notices))))
+
+(defun samskritam--join-analysis-forms (tokens property)
+  "Join TOKENS using PROPERTY, without spaces after hyphenated forms."
+  (let ((result "") previous-hyphen)
+    (dolist (token tokens result)
+      (let ((form (plist-get token property)))
+        (unless (string-empty-p form)
+          (unless (or (string-empty-p result) previous-hyphen)
+            (setq result (concat result " ")))
+          (setq result (concat result form)
+                previous-hyphen (string-suffix-p "-" form)))))))
+
+(defun samskritam--analysis-current-token ()
+  "Return the token at point in a grammar analysis buffer."
+  (or (get-text-property (point) 'samskritam-token)
+      (and (> (point) (point-min))
+           (get-text-property (1- (point)) 'samskritam-token))
+      (user-error "Move point to an analyzed token first")))
+
+(defun samskritam--analysis-details-overlay ()
+  "Return the token detail overlay at point."
+  (or (get-text-property (point) 'samskritam-details-overlay)
+      (and (> (point) (point-min))
+           (get-text-property (1- (point)) 'samskritam-details-overlay))))
+
+(defun samskritam--analysis-button-action (button)
+  "Toggle details associated with token BUTTON."
+  (let ((overlay (button-get button 'samskritam-details-overlay)))
+    (when (overlayp overlay)
+      (overlay-put overlay 'invisible
+                   (unless (overlay-get overlay 'invisible)
+                     'samskritam-analysis-detail)))))
+
+(defun samskritam-analysis-toggle-details ()
+  "Toggle grammatical details for the token at point."
+  (interactive)
+  (let ((overlay (samskritam--analysis-details-overlay)))
+    (unless (overlayp overlay)
+      (user-error "Move point to an analyzed token first"))
+    (overlay-put overlay 'invisible
+                 (unless (overlay-get overlay 'invisible)
+                   'samskritam-analysis-detail))))
+
+(defun samskritam-analysis-next-token ()
+  "Move point to the next analyzed token, wrapping at the end."
+  (interactive)
+  (forward-button 1 t t))
+
+(defun samskritam-analysis-previous-token ()
+  "Move point to the previous analyzed token, wrapping at the beginning."
+  (interactive)
+  (backward-button 1 t t))
+
+(defun samskritam--analysis-lookup-token (dictionary)
+  "Look up the current token's lemma in DICTIONARY."
+  (let* ((token (samskritam--analysis-current-token))
+         (lemma (plist-get token :lemma)))
+    (when (string-empty-p lemma)
+      (user-error "DharmaMitra did not return a lemma for this token"))
+    (samskritam--capture-original-context)
+    (samskritam--display-dictionary-buffer
+     (samskritam--fetch-definition lemma dictionary))))
+
+(defun samskritam-analysis-lookup-lemma ()
+  "Look up the current token's lemma in the default dictionary."
+  (interactive)
+  (samskritam--analysis-lookup-token samskritam-default-dictionary))
+
+(defun samskritam-analysis-choose-dictionary ()
+  "Choose a dictionary and look up the current token's lemma."
+  (interactive)
+  (samskritam--analysis-lookup-token
+   (completing-read "Dictionary: "
+                    (mapcar #'car samskritam-ambuda-dict-choices)
+                    nil t nil nil samskritam-default-dictionary)))
+
+(defun samskritam-analysis-translate-token ()
+  "Translate the current analyzed token from Sanskrit."
+  (interactive)
+  (let* ((token (samskritam--analysis-current-token))
+         (form (plist-get token :form)))
+    (samskritam-translate-from-sanskrit form)))
+
+(defun samskritam-analysis-translate-passage ()
+  "Translate the complete passage represented by this analysis buffer."
+  (interactive)
+  (samskritam-translate-from-sanskrit samskritam-analysis-source-text))
+
+(defun samskritam-analysis-copy-lemma ()
+  "Copy the current token's lemma to the kill ring."
+  (interactive)
+  (let ((lemma (plist-get (samskritam--analysis-current-token) :lemma)))
+    (when (string-empty-p lemma)
+      (user-error "DharmaMitra did not return a lemma for this token"))
+    (kill-new lemma)
+    (message "Copied lemma: %s" lemma)))
+
+(defun samskritam-analysis-open-source ()
+  "Open a dictionary source associated with the current token."
+  (interactive)
+  (let* ((token (samskritam--analysis-current-token))
+         (sources (seq-filter
+                   (lambda (source)
+                     (let ((url (plist-get source :url)))
+                       (and (stringp url) (not (string-empty-p url)))))
+                   (plist-get token :sources))))
+    (unless sources
+      (user-error "No source link is available for this token"))
+    (let* ((choices
+            (mapcar
+             (lambda (source)
+               (cons (or (plist-get source :source)
+                         (plist-get source :url))
+                     (plist-get source :url)))
+             sources))
+           (choice (if (= (length choices) 1)
+                       (caar choices)
+                     (completing-read "Open source: " choices nil t))))
+      (browse-url (cdr (assoc choice choices))))))
+
+(defun samskritam-analysis-back-to-source ()
+  "Return to the source position for the current analysis."
+  (interactive)
+  (unless (and (markerp samskritam-analysis-source-marker)
+               (marker-buffer samskritam-analysis-source-marker))
+    (user-error "The source buffer is no longer available"))
+  (let ((marker samskritam-analysis-source-marker))
+    (pop-to-buffer (marker-buffer marker))
+    (goto-char marker)))
+
+(defun samskritam-analysis-quit ()
+  "Quit the current grammar analysis window."
+  (interactive)
+  (quit-window))
+
+(defun samskritam--render-analysis-loading (buffer text)
+  "Prepare BUFFER to show that TEXT is being analyzed."
+  (with-current-buffer buffer
+    (setq samskritam-analysis-data nil)
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (remove-overlays)
+      (insert (propertize "Samskritam Grammar Analysis\n"
+                          'face '(:height 1.2 :weight bold))
+              "\n"
+              (propertize "Analyzing with DharmaMitra…\n"
+                          'face 'shadow)
+              "\n"
+              text
+              "\n\nPress x to cancel the request."))))
+
+(defun samskritam--render-analysis-error (buffer message)
+  "Render analysis error MESSAGE in BUFFER."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq samskritam-analysis-data nil)
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (remove-overlays)
+        (insert (propertize "Samskritam Grammar Analysis\n"
+                            'face '(:height 1.2 :weight bold))
+                "\n"
+                (propertize message 'face 'error)
+                "\n\nPress g to retry or b to return to the source.")))))
+
+(defun samskritam--render-analysis (buffer data)
+  "Render normalized grammar DATA in BUFFER."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq samskritam-analysis-data data)
+      (let* ((inhibit-read-only t)
+             (tokens (plist-get data :tokens))
+             (segmented (samskritam--join-analysis-forms tokens :form))
+             (lemmatized (samskritam--join-analysis-forms tokens :lemma)))
+        (erase-buffer)
+        (remove-overlays)
+        (insert (propertize "Samskritam Grammar Analysis\n"
+                            'face '(:height 1.2 :weight bold))
+                "Analysis generated by the DharmaMitra API.\n"
+                "\n"
+                (propertize "Original:   " 'face 'shadow)
+                samskritam-analysis-source-text "\n"
+                (propertize "Segmented:  " 'face 'shadow)
+                segmented "\n"
+                (propertize "Lemmatized: " 'face 'shadow)
+                lemmatized "\n\n"
+                (propertize
+                 "DharmaMitra output is model-generated; verify critical readings.\n\n"
+                 'face 'warning))
+        (dolist (notice (plist-get data :notices))
+          (insert (propertize (concat notice "\n\n") 'face 'warning)))
+        (cl-loop
+         for token in tokens
+         for index from 1
+         do
+         (let* ((block-start (point))
+                (form (plist-get token :form))
+                (lemma (plist-get token :lemma))
+                (tag (plist-get token :tag))
+                (sources (delete-dups
+                          (delq nil
+                                (mapcar (lambda (source)
+                                          (plist-get source :source))
+                                        (plist-get token :sources)))))
+                (button
+                 (insert-text-button
+                  (format "%2d  %s%s"
+                          index
+                          form
+                          (if (or (string-empty-p lemma)
+                                  (string= form lemma))
+                              ""
+                            (format "  →  %s" lemma)))
+                  'face 'samskritam-analysis-form-face
+                  'follow-link t
+                  'help-echo "RET: toggle grammatical details"
+                  'action #'samskritam--analysis-button-action))
+                details-start details-end overlay)
+           (insert "\n")
+           (setq details-start (point))
+           (unless (string-empty-p lemma)
+             (insert "    " (propertize "Lemma: " 'face 'shadow)
+                     (propertize lemma 'face 'samskritam-analysis-lemma-face)
+                     "\n"))
+           (unless (string-empty-p tag)
+             (insert "    " (propertize "Grammar: " 'face 'shadow)
+                     (propertize tag 'face 'samskritam-analysis-tag-face)
+                     "\n"))
+           (when sources
+             (insert "    " (propertize "Sources: " 'face 'shadow)
+                     (string-join sources "; ") "\n"))
+           (setq details-end (point)
+                 overlay (make-overlay details-start details-end))
+           (overlay-put overlay 'samskritam-analysis-detail t)
+           (button-put button 'samskritam-details-overlay overlay)
+           (add-text-properties
+            block-start details-end
+            (list 'samskritam-token token
+                  'samskritam-details-overlay overlay))
+           (insert "\n")))
+        (goto-char (point-min))
+        (forward-button 1 nil nil)))))
+
+(defun samskritam--analysis-response-body ()
+  "Parse the JSON body in the current URL response buffer."
+  (goto-char (point-min))
+  (if (and (boundp 'url-http-end-of-headers)
+           url-http-end-of-headers)
+      (goto-char url-http-end-of-headers)
+    (unless (re-search-forward "\r?\n\r?\n" nil t)
+      (error "DharmaMitra returned a malformed HTTP response")))
+  (json-parse-buffer :object-type 'alist
+                     :array-type 'list
+                     :null-object nil
+                     :false-object nil))
+
+(defun samskritam--analysis-response-callback
+    (status result-buffer cache-key script)
+  "Handle DharmaMitra response STATUS for RESULT-BUFFER and CACHE-KEY.
+SCRIPT determines the output script used for forms and lemmas."
+  (let ((response-buffer (current-buffer))
+        (http-status
+         (and (boundp 'url-http-response-status)
+              url-http-response-status)))
+    (unwind-protect
+        (when (buffer-live-p result-buffer)
+          (with-current-buffer result-buffer
+            (when (eq samskritam--analysis-request-buffer response-buffer)
+              (when (timerp samskritam--analysis-timeout-timer)
+                (cancel-timer samskritam--analysis-timeout-timer))
+              (setq samskritam--analysis-timeout-timer nil
+                    samskritam--analysis-request-buffer nil)
+              (let ((request-error (plist-get status :error)))
+                (cond
+                 (request-error
+                  (samskritam--render-analysis-error
+                   result-buffer
+                   (format "DharmaMitra request failed: %s" request-error)))
+                 ((and http-status (>= http-status 400))
+                  (samskritam--render-analysis-error
+                   result-buffer
+                   (format "DharmaMitra returned HTTP %d" http-status)))
+                 (t
+                  (condition-case err
+                      (let* ((response
+                              (with-current-buffer response-buffer
+                                (samskritam--analysis-response-body)))
+                             (data
+                              (samskritam--normalize-dharmamitra-response
+                               response script)))
+                        (puthash cache-key data samskritam--analysis-cache)
+                        (samskritam--render-analysis result-buffer data)
+                        (message "DharmaMitra grammar analysis complete"))
+                    (error
+                     (samskritam--render-analysis-error
+                      result-buffer
+                      (format "Could not read DharmaMitra response: %s"
+                              (error-message-string err)))))))))))
+      (when (buffer-live-p response-buffer)
+        (kill-buffer response-buffer)))))
+
+(defun samskritam--analysis-timeout (result-buffer request-buffer)
+  "Stop REQUEST-BUFFER after timeout and update RESULT-BUFFER."
+  (when (buffer-live-p result-buffer)
+    (with-current-buffer result-buffer
+      (when (eq samskritam--analysis-request-buffer request-buffer)
+        (setq samskritam--analysis-request-buffer nil
+              samskritam--analysis-timeout-timer nil)
+        (when (buffer-live-p request-buffer)
+          (kill-buffer request-buffer))
+        (samskritam--render-analysis-error
+         result-buffer
+         (format "DharmaMitra analysis timed out after %d seconds"
+                 samskritam-dharmamitra-timeout))))))
+
+(defun samskritam--start-analysis-request (buffer text cache-key)
+  "Start asynchronous analysis of TEXT, displaying it in BUFFER."
+  (let* ((script (if (samskritam--devanagari-p text)
+                     'devanagari
+                   'iast))
+         (request-text (if (eq script 'devanagari)
+                           (samskritam--devanagari-to-iast text)
+                         text))
+         (url-request-method "POST")
+         (url-request-extra-headers
+          '(("Content-Type" . "application/json; charset=utf-8")
+            ("Accept" . "application/json")))
+         (url-request-data
+          (encode-coding-string
+           (json-encode
+            `(("texts" . [,request-text])
+              ("mode" . "unsandhied-lemma-morphosyntax")
+              ("human_readable_tags" . t)
+              ("grammar_type" . ,samskritam-dharmamitra-grammar-style)))
+           'utf-8))
+         (request-buffer
+          (url-retrieve samskritam-dharmamitra-endpoint
+                        #'samskritam--analysis-response-callback
+                        (list buffer cache-key script)
+                        t t)))
+    (unless (bufferp request-buffer)
+      (samskritam--render-analysis-error
+       buffer "Could not start the DharmaMitra request")
+      (user-error "Could not start the DharmaMitra request"))
+    (with-current-buffer buffer
+      (setq samskritam--analysis-request-buffer request-buffer
+            samskritam--analysis-timeout-timer
+            (run-at-time samskritam-dharmamitra-timeout nil
+                         #'samskritam--analysis-timeout
+                         buffer request-buffer)))))
+
+(defun samskritam--stop-analysis-request ()
+  "Release the current analysis buffer's pending request and timer."
+  (let ((request-buffer samskritam--analysis-request-buffer)
+        (timer samskritam--analysis-timeout-timer))
+    ;; Detach first so a late callback cannot render a canceled request.
+    (setq samskritam--analysis-request-buffer nil
+          samskritam--analysis-timeout-timer nil)
+    (when (timerp timer)
+      (cancel-timer timer))
+    (when (buffer-live-p request-buffer)
+      (kill-buffer request-buffer))))
+
+(defun samskritam-cancel-analysis ()
+  "Cancel the in-progress DharmaMitra request in this analysis buffer."
+  (interactive)
+  (unless (buffer-live-p samskritam--analysis-request-buffer)
+    (user-error "No grammar request is in progress"))
+  (samskritam--stop-analysis-request)
+  (samskritam--render-analysis-error (current-buffer)
+                                     "DharmaMitra analysis canceled"))
+
+(defun samskritam-analysis-refresh ()
+  "Request a fresh analysis of the current source text."
+  (interactive)
+  (unless (derived-mode-p 'samskritam-analysis-mode)
+    (user-error "Not in a Samskritam analysis buffer"))
+  (when (and samskritam-dharmamitra-max-characters
+             (> (length samskritam-analysis-source-text)
+                samskritam-dharmamitra-max-characters))
+    (user-error "Analysis text exceeds the %d character limit"
+                samskritam-dharmamitra-max-characters))
+  (samskritam--confirm-dharmamitra-request)
+  (when (buffer-live-p samskritam--analysis-request-buffer)
+    (samskritam-cancel-analysis))
+  (setq samskritam--analysis-cache-key
+        (samskritam--analysis-cache-key samskritam-analysis-source-text))
+  (remhash samskritam--analysis-cache-key samskritam--analysis-cache)
+  (samskritam--render-analysis-loading (current-buffer)
+                                       samskritam-analysis-source-text)
+  (samskritam--start-analysis-request
+   (current-buffer)
+   samskritam-analysis-source-text
+   samskritam--analysis-cache-key))
+
+(transient-define-prefix samskritam-analysis-transient ()
+  "Transient for navigating and using a grammar analysis."
+  [:description
+   (lambda ()
+     (let ((token (ignore-errors (samskritam--analysis-current-token))))
+       (format "Samskritam Grammar%s"
+               (if token
+                   (format " — %s" (plist-get token :form))
+                 ""))))]
+  [["Navigate"
+    ("n" "Next token" samskritam-analysis-next-token :transient t)
+    ("p" "Previous token" samskritam-analysis-previous-token :transient t)
+    ("RET" "Toggle details" samskritam-analysis-toggle-details :transient t)]
+   ["Current token"
+    ("d" "Look up lemma" samskritam-analysis-lookup-lemma)
+    ("D" "Choose dictionary" samskritam-analysis-choose-dictionary)
+    ("t" "Translate token" samskritam-analysis-translate-token)
+    ("c" "Copy lemma" samskritam-analysis-copy-lemma :transient t)
+    ("o" "Open source" samskritam-analysis-open-source)]
+   ["Passage and request"
+    ("T" "Translate passage" samskritam-analysis-translate-passage)
+    ("g" "Analyze again" samskritam-analysis-refresh)
+    ("x" "Cancel request" samskritam-cancel-analysis
+     :inapt-if-not
+     (lambda () (buffer-live-p samskritam--analysis-request-buffer)))
+    ("b" "Back to source" samskritam-analysis-back-to-source)
+    ("q" "Quit analysis" samskritam-analysis-quit)]])
+
+(define-derived-mode samskritam-analysis-mode special-mode
+  "Samskritam-Analysis"
+  "Major mode for navigating Samskritam grammar analysis."
+  :group 'samskritam
+  (add-to-invisibility-spec 'samskritam-analysis-detail)
+  (add-hook 'kill-buffer-hook #'samskritam--stop-analysis-request nil t)
+  (setq-local header-line-format
+              " DharmaMitra API | [n/p] token  [RET] details  [d/D] dictionary  [t] translate  [s/?] actions  [b] source  [q] quit"))
+
+(define-key samskritam-analysis-mode-map (kbd "n")
+            #'samskritam-analysis-next-token)
+(define-key samskritam-analysis-mode-map (kbd "p")
+            #'samskritam-analysis-previous-token)
+(define-key samskritam-analysis-mode-map (kbd "RET")
+            #'samskritam-analysis-toggle-details)
+(define-key samskritam-analysis-mode-map (kbd "d")
+            #'samskritam-analysis-lookup-lemma)
+(define-key samskritam-analysis-mode-map (kbd "D")
+            #'samskritam-analysis-choose-dictionary)
+(define-key samskritam-analysis-mode-map (kbd "t")
+            #'samskritam-analysis-translate-token)
+(define-key samskritam-analysis-mode-map (kbd "T")
+            #'samskritam-analysis-translate-passage)
+(define-key samskritam-analysis-mode-map (kbd "c")
+            #'samskritam-analysis-copy-lemma)
+(define-key samskritam-analysis-mode-map (kbd "o")
+            #'samskritam-analysis-open-source)
+(define-key samskritam-analysis-mode-map (kbd "g")
+            #'samskritam-analysis-refresh)
+(define-key samskritam-analysis-mode-map (kbd "x")
+            #'samskritam-cancel-analysis)
+(define-key samskritam-analysis-mode-map (kbd "b")
+            #'samskritam-analysis-back-to-source)
+(define-key samskritam-analysis-mode-map (kbd "q")
+            #'samskritam-analysis-quit)
+(define-key samskritam-analysis-mode-map (kbd "s")
+            #'samskritam-analysis-transient)
+(define-key samskritam-analysis-mode-map (kbd "?")
+            #'samskritam-analysis-transient)
+
+;;;###autoload
+(defun samskritam-analyze-text (&optional text)
+  "Analyze Sanskrit TEXT with DharmaMitra in a navigable buffer.
+Interactively, analyze the active region or sentence around point.  When
+neither is available, prompt for text.  Requests are asynchronous."
+  (interactive)
+  (let* ((source-buffer (current-buffer))
+         (source-position (point))
+         (source-marker (copy-marker (point)))
+         (text (string-trim
+                (or text
+                    (samskritam--analysis-text-at-point)
+                    (read-string "Sanskrit text to analyze: "))))
+         (cache-key (samskritam--analysis-cache-key text))
+         (cached (gethash cache-key samskritam--analysis-cache))
+         (buffer (get-buffer-create "*Samskritam Grammar*")))
+    (when (string-empty-p text)
+      (user-error "No Sanskrit text to analyze"))
+    (when (and samskritam-dharmamitra-max-characters
+               (> (length text) samskritam-dharmamitra-max-characters))
+      (user-error "Analysis text exceeds the %d character limit"
+                  samskritam-dharmamitra-max-characters))
+    (unless cached
+      (samskritam--confirm-dharmamitra-request))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'samskritam-analysis-mode)
+        (samskritam-analysis-mode))
+      (samskritam--stop-analysis-request)
+      (setq samskritam-analysis-source-text text
+            samskritam-analysis-source-marker source-marker
+            samskritam--analysis-cache-key cache-key
+            samskritam--analysis-request-buffer nil
+            samskritam--analysis-timeout-timer nil))
+    (set-marker source-marker source-position source-buffer)
+    (if cached
+        (samskritam--render-analysis buffer cached)
+      (samskritam--render-analysis-loading buffer text)
+      (samskritam--start-analysis-request buffer text cache-key))
+    (pop-to-buffer buffer)))
+
 (defun samskritam--set-default-dictionary-action ()
   "Prompt for and set the default dictionary."
   (interactive)
@@ -915,6 +1585,16 @@ Return to the original buffer and position."
       (message "Translation language set to: %s"
                samskritam-translation-language))))
 
+(defun samskritam--set-grammar-style-action ()
+  "Prompt for the DharmaMitra grammar terminology style."
+  (interactive)
+  (let ((style
+         (completing-read "Grammar terminology: "
+                          '("western" "indic") nil t nil nil
+                          samskritam-dharmamitra-grammar-style)))
+    (customize-set-variable 'samskritam-dharmamitra-grammar-style style)
+    (message "Grammar terminology set to: %s" style)))
+
 (defun samskritam--save-settings ()
   "Persist the settings exposed by `samskritam-settings-transient'."
   (interactive)
@@ -924,6 +1604,9 @@ Return to the original buffer and position."
    'samskritam-keymap-prefix samskritam-keymap-prefix)
   (customize-save-variable
    'samskritam-translation-language samskritam-translation-language)
+  (customize-save-variable
+   'samskritam-dharmamitra-grammar-style
+   samskritam-dharmamitra-grammar-style)
   (message "Settings saved."))
 
 (transient-define-prefix samskritam-settings-transient ()
@@ -933,6 +1616,8 @@ Return to the original buffer and position."
     :transient t)
    ("k" "Keymap Prefix" samskritam--set-keymap-prefix-action :transient t)
    ("l" "Translation Language" samskritam--set-translation-language-action
+    :transient t)
+   ("g" "Grammar Terminology" samskritam--set-grammar-style-action
     :transient t)]
   ["Persistence"
    ("s" "Save Settings" samskritam--save-settings :transient t)
@@ -1003,6 +1688,8 @@ Return to the original buffer and position."
     ("O" "Show Amarakosha" (lambda () (interactive) (samskritam--show-dictionary-buffer "Amarakosha")))]
    ]
   [
+   ["Analysis"
+    ("g" "Grammar with DharmaMitra" samskritam-analyze-text)]
    ["Settings"
     ("i" "Toggle IME" samskritam--toggle-input-method :transient t)
     ("c" "Settings" samskritam-settings-transient)]
