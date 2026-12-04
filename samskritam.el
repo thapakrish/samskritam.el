@@ -651,7 +651,7 @@ Return to the original buffer and position."
                 (let* ((buffer-name (buffer-name))
                        (dict-name (replace-regexp-in-string "\\*" "" buffer-name)))
                   (propertize
-                   (format " %s | [n]ext [p]rev | [j]ump | [f]old [u]nfold [t]oggle | [s]how menu | [q]uit"
+                   (format " %s via Ambuda (ambuda.org) | [n]ext [p]rev | [j]ump | [f]old [u]nfold [t]oggle | [s]how menu | [q]uit"
                            dict-name)
                    'face 'header-line)))))
 

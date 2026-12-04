@@ -44,7 +44,9 @@ For quicker access to common functions:
 
 * Key Features
 ** Dictionary Integration
-The package fetches word definitions from multiple dictionaries available on Ambuda.org, including:
+Dictionary definitions are provided through [[https://ambuda.org/][Ambuda]]. Each dictionary buffer
+credits Ambuda alongside the dictionary name in its persistent header.
+Available dictionaries include:
 - Apte
 - Apte-Kosh
 - MW (Monier-Williams)
