@@ -30,6 +30,14 @@
     (insert "HTTP/1.1 200 OK\n\n<html><body></body></html>")
     (should-not (samskritam--ambuda-response-text))))
 
+(ert-deftest samskritam-ambuda-response-text-handles-crlf-headers ()
+  (with-temp-buffer
+    (insert "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"
+            "<html><body><div id=\"dict--response\">"
+            "<ul><li>राम m. Rama</li></ul></div></body></html>")
+    (should (equal (samskritam--ambuda-response-text)
+                   "• राम m. Rama"))))
+
 (ert-deftest samskritam-mode-preserves-global-bindings ()
   (let* ((prefix (kbd samskritam-keymap-prefix))
          (input-key (kbd "C-\\"))
@@ -197,7 +205,42 @@
     (goto-char (point-min))
     (search-forward "सीता")
     (should (equal (samskritam--sentence-at-point)
-                   "सीता फलम् खादति॥"))))
+                   "सीता फलम् खादति॥"))
+    (goto-char (point-max))
+    (should (equal (samskritam--sentence-at-point)
+                   "सीता फलम् खादति॥")))
+  (with-temp-buffer
+    (insert "रामो वनं गच्छति।।")
+    (goto-char (point-max))
+    (should (equal (samskritam--sentence-at-point)
+                   "रामो वनं गच्छति।।")))
+  (with-temp-buffer
+    (insert "रामो वनं गच्छति।। सीता फलम् खादति।।")
+    (goto-char (point-min))
+    (search-forward "वनं")
+    (should (equal (samskritam--sentence-at-point)
+                   "रामो वनं गच्छति।।"))
+    (goto-char (point-min))
+    (search-forward "गच्छति।")
+    (should (equal (samskritam--sentence-at-point)
+                   "रामो वनं गच्छति।।"))
+    (goto-char (point-max))
+    (should (equal (samskritam--sentence-at-point)
+                   "सीता फलम् खादति।।")))
+  (with-temp-buffer
+    (insert "rāmo vanaṃ gacchati..")
+    (goto-char (point-max))
+    (should (equal (samskritam--sentence-at-point)
+                   "rāmo vanaṃ gacchati..")))
+  (with-temp-buffer
+    (insert "।।")
+    (goto-char (point-max))
+    (should-not (samskritam--sentence-at-point)))
+  (with-temp-buffer
+    (insert "रामः।   \n   सीता।")
+    (goto-char (point-min))
+    (search-forward "रामः। ")
+    (should-not (samskritam--sentence-at-point))))
 
 (ert-deftest samskritam-transliterates-devanagari-to-iast ()
   (should (equal (samskritam--devanagari-to-iast
@@ -205,7 +248,10 @@
                  "rāmo vanaṃ gacchati."))
   (should (equal (samskritam--devanagari-to-iast
                   "संस्कृतम् कृष्णः ज्ञानम् श्रीः")
-                 "saṃskṛtam kṛṣṇaḥ jñānam śrīḥ")))
+                 "saṃskṛtam kṛṣṇaḥ jñānam śrīḥ"))
+  (should (equal (samskritam--devanagari-to-iast
+                  "अग्निमीळे पुरोहितं")
+                 "agnimīḻe purohitaṃ")))
 
 (ert-deftest samskritam-transliterates-iast-to-devanagari ()
   (should (equal (samskritam--iast-to-devanagari "am̐") "अँ"))
@@ -214,7 +260,10 @@
                  "रामः वनम् गच्छति"))
   (should (equal (samskritam--iast-to-devanagari
                   "saṃskṛtam kṛṣṇa jñāna śrī")
-                 "संस्कृतम् कृष्ण ज्ञान श्री")))
+                 "संस्कृतम् कृष्ण ज्ञान श्री"))
+  (should (equal (samskritam--iast-to-devanagari
+                  "Rāmaḥ Śrīḥ agnimīḻe")
+                 "रामः श्रीः अग्निमीळे")))
 
 (ert-deftest samskritam-normalizes-dharmamitra-response ()
   (let* ((response
@@ -387,8 +436,9 @@
             (should (equal (alist-get 'grammar_type payload) "western"))
             (should (eq callback
                         #'samskritam--analysis-response-callback))
-            (should (= (length callback-args) 3))
-            (should (eq (nth 2 callback-args) 'iast))))
+            (should (= (length callback-args) 4))
+            (should (eq (nth 2 callback-args) 'iast))
+            (should (consp (nth 3 callback-args)))))
       (when (buffer-live-p request-buffer)
         (kill-buffer request-buffer))
       (let ((buffer (get-buffer "*Samskritam Grammar*")))
@@ -570,5 +620,187 @@
       (let ((buffer (get-buffer "*Test*")))
         (when buffer
           (kill-buffer buffer))))))
+
+(ert-deftest samskritam-analysis-handles-http-redirect-response ()
+  (let ((samskritam--analysis-cache (make-hash-table :test #'equal))
+        (samskritam-dharmamitra-confirm-before-send nil)
+        (initial-buffer (generate-new-buffer " *samskritam-initial*"))
+        (redirect-buffer (generate-new-buffer " *samskritam-redirect*"))
+        captured-callback captured-args)
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'url-retrieve)
+                     (lambda (_url cb cbargs &rest _)
+                       (setq captured-callback cb
+                             captured-args cbargs)
+                       initial-buffer))
+                    ((symbol-function 'run-at-time)
+                     (lambda (&rest _) nil))
+                    ((symbol-function 'pop-to-buffer)
+                     (lambda (buffer &rest _) buffer)))
+            (with-temp-buffer
+              (samskritam-analyze-text "rāmaḥ")))
+          (kill-buffer initial-buffer)
+          (with-current-buffer redirect-buffer
+            (insert "HTTP/1.1 200 OK\r\n\r\n"
+                    "[{\"grammatical_analysis\":[{\"unsandhied\":\"rāmaḥ\","
+                    "\"lemma\":\"rāma\",\"tag\":\"Nominative\"}]}]")
+            (setq-local url-http-response-status 200)
+            (apply captured-callback nil captured-args))
+          (should-not (buffer-live-p redirect-buffer))
+          (with-current-buffer "*Samskritam Grammar*"
+            (should samskritam-analysis-data)
+            (should (string-match-p "rāmaḥ" (buffer-string)))
+            (should-not samskritam--analysis-request-id)))
+      (when (buffer-live-p initial-buffer) (kill-buffer initial-buffer))
+      (when (buffer-live-p redirect-buffer) (kill-buffer redirect-buffer))
+      (let ((buf (get-buffer "*Samskritam Grammar*")))
+        (when buf (kill-buffer buf))))))
+
+(ert-deftest samskritam-analysis-handles-synchronous-callback ()
+  (let ((samskritam--analysis-cache (make-hash-table :test #'equal))
+        (samskritam-dharmamitra-confirm-before-send nil)
+        (request-buffer (generate-new-buffer " *samskritam-sync*"))
+        timer-armed)
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'url-retrieve)
+                     (lambda (_url cb cbargs &rest _)
+                       (with-current-buffer request-buffer
+                         (insert "HTTP/1.1 200 OK\r\n\r\n"
+                                 "[{\"grammatical_analysis\":[{\"unsandhied\":\"rāmaḥ\","
+                                 "\"lemma\":\"rāma\",\"tag\":\"Nominative\"}]}]")
+                         (setq-local url-http-response-status 200)
+                         (apply cb nil cbargs))
+                       request-buffer))
+                    ((symbol-function 'run-at-time)
+                     (lambda (&rest _) (setq timer-armed t) nil))
+                    ((symbol-function 'pop-to-buffer)
+                     (lambda (buffer &rest _) buffer)))
+            (with-temp-buffer
+              (samskritam-analyze-text "rāmaḥ")))
+          (should-not timer-armed)
+          (should-not (buffer-live-p request-buffer))
+          (with-current-buffer "*Samskritam Grammar*"
+            (should samskritam-analysis-data)
+            (should-not samskritam--analysis-request-id)
+            (should-not samskritam--analysis-request-buffer)))
+      (when (buffer-live-p request-buffer) (kill-buffer request-buffer))
+      (let ((buf (get-buffer "*Samskritam Grammar*")))
+        (when buf (kill-buffer buf))))))
+
+(ert-deftest samskritam-analysis-cancel-and-timeout-never-prompt-with-process ()
+  (dolist (mode '(cancel timeout))
+    (let* ((result (generate-new-buffer " *samskritam-result*"))
+           (request (generate-new-buffer " *samskritam-proc-req*"))
+           (proc (make-pipe-process :name "samskritam-test-proc"
+                                    :buffer request
+                                    :noquery nil))
+           (request-id (cons nil nil))
+           (kill-buffer-query-functions
+            (list #'process-kill-buffer-query-function)))
+      (unwind-protect
+          (cl-letf (((symbol-function 'yes-or-no-p)
+                     (lambda (&rest _)
+                       (ert-fail "Stopping an analysis request must not prompt"))))
+            (set-process-query-on-exit-flag proc t)
+            (with-current-buffer result
+              (samskritam-analysis-mode)
+              (setq samskritam--analysis-request-id request-id
+                    samskritam--analysis-request-buffer request)
+              (if (eq mode 'cancel)
+                  (samskritam-cancel-analysis)
+                (samskritam--analysis-timeout result request-id)))
+            (should-not (buffer-live-p request))
+            (should-not (process-live-p proc)))
+        (when (process-live-p proc)
+          (set-process-query-on-exit-flag proc nil)
+          (delete-process proc))
+        (let ((kill-buffer-query-functions nil))
+          (when (buffer-live-p request) (kill-buffer request))
+          (when (buffer-live-p result) (kill-buffer result)))))))
+
+(ert-deftest samskritam-analysis-does-not-create-buffer-on-declined-confirmation ()
+  (let ((samskritam-dharmamitra-confirm-before-send t)
+        (samskritam--dharmamitra-session-approved nil))
+    (let ((existing (get-buffer "*Samskritam Grammar*")))
+      (when existing (kill-buffer existing)))
+    (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) nil)))
+      (with-temp-buffer
+        (should-error (samskritam-analyze-text "rāmaḥ") :type 'user-error)))
+    (should-not (get-buffer "*Samskritam Grammar*"))))
+
+(ert-deftest samskritam-analysis-open-source-validates-and-disambiguates-urls ()
+  (let ((buffer (generate-new-buffer " *samskritam-source-test*"))
+        (data '(:tokens
+                ((:form "rāmaḥ" :lemma "rāma" :tag "Nominative"
+                  :sources ((:source "MW" :url "https://example.test/1")
+                            (:source "MW" :url "https://example.test/2")
+                            (:source "" :url "https://example.test/3")
+                            (:source "Bad" :url "file:///etc/passwd"))))
+                :notices nil))
+        seen-choices opened-url)
+    (unwind-protect
+        (with-current-buffer buffer
+          (samskritam-analysis-mode)
+          (setq samskritam-analysis-source-text "rāmaḥ")
+          (samskritam--render-analysis buffer data)
+          (cl-letf (((symbol-function 'completing-read)
+                     (lambda (_prompt choices &rest _)
+                       (setq seen-choices choices)
+                       (caadr choices)))
+                    ((symbol-function 'browse-url)
+                     (lambda (url) (setq opened-url url))))
+            (samskritam-analysis-open-source))
+          (should (= (length seen-choices) 3))
+          (should (equal opened-url "https://example.test/2"))
+          (should (assoc "https://example.test/3" seen-choices)))
+      (kill-buffer buffer))))
+
+(ert-deftest samskritam-analysis-lookup-lemma-trims-compound-hyphen ()
+  (let ((buffer (generate-new-buffer " *samskritam-lemma-test*"))
+        (data '(:tokens
+                ((:form "धर्म-" :lemma "धर्म-" :tag "Compound" :sources nil))
+                :notices nil))
+        fetched-word)
+    (unwind-protect
+        (with-current-buffer buffer
+          (samskritam-analysis-mode)
+          (setq samskritam-analysis-source-text "धर्मक्षेत्रे")
+          (samskritam--render-analysis buffer data)
+          (cl-letf (((symbol-function 'samskritam--fetch-definition)
+                     (lambda (word _dict) (setq fetched-word word) nil))
+                    ((symbol-function 'samskritam--display-dictionary-buffer)
+                     #'ignore))
+            (samskritam-analysis-lookup-lemma))
+          (should (equal fetched-word "धर्म"))
+          (goto-char (point-min))
+          (cl-letf (((symbol-function 'completing-read)
+                     (lambda (&rest _)
+                       (ert-fail "Should check token before prompting"))))
+            (should-error (samskritam-analysis-choose-dictionary)
+                          :type 'user-error)))
+      (kill-buffer buffer))))
+
+(ert-deftest samskritam-analysis-rejects-object-error-response ()
+  (should-error
+   (samskritam--normalize-dharmamitra-response '((detail . "Bad request")))
+   :type 'error))
+
+(ert-deftest samskritam-quit-dictionary-buffer-safe-when-sole-window ()
+  (let ((source (generate-new-buffer " *samskritam-src*"))
+        (dict (generate-new-buffer "*MW-test*")))
+    (unwind-protect
+        (with-current-buffer dict
+          (samskritam-dictionary-mode)
+          (let ((samskritam-dictionary-window (selected-window))
+                (samskritam-original-window (selected-window))
+                (samskritam-original-buffer source)
+                (samskritam-original-position 1))
+            (cl-letf (((symbol-function 'one-window-p) (lambda (&rest _) t)))
+              (samskritam--quit-dictionary-buffer))
+            (should-not samskritam-dictionary-window)))
+      (when (buffer-live-p source) (kill-buffer source))
+      (when (buffer-live-p dict) (kill-buffer dict)))))
 
 ;;; samskritam-test.el ends here

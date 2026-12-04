@@ -1,4 +1,4 @@
-;;; samskritam.el --- Sanskrit dictionaries, translation, and input -*- lexical-binding: t -*-
+;;; samskritam.el --- Sanskrit dictionaries, grammar, translation, and input -*- lexical-binding: t -*-
 
 ;; Copyright (C) 2022 Krishna Thapa
 
@@ -205,7 +205,6 @@ Set this to nil to disable the limit."
                                    &optional output-destination))
 (defvar google-translate-supported-languages-alist)
 
-;;;###autoload
 (defun samskritam--get-word-at-point ()
   "Get word at point, considering pdf-view-mode and region."
   (cond
@@ -220,7 +219,6 @@ Set this to nil to disable the limit."
       (when w
         (substring-no-properties w))))))
 
-;;;###autoload
 (defun samskritam--get-word-from-user ()
   "Prompt user for a word to look up."
   (read-string "Enter word to look up: "))
@@ -292,7 +290,6 @@ neither is available."
   (interactive)
   (samskritam-translate-to-sanskrit samskritam--current-word))
 
-;;;###autoload
 (defun samskritam--show-dictionary-buffer (dict-name)
   "Show the buffer for DICT-NAME dictionary."
   (let ((buffer-name (concat "*" dict-name "*")))
@@ -314,21 +311,19 @@ neither is available."
           (select-window samskritam-dictionary-window))
       (message "No buffer found for %s dictionary" dict-name))))
 
-;;;###autoload
 (defun samskritam--list-all-dictionary-buffers ()
   "List all available dictionary buffers."
   (interactive)
-  (let ((buffers (cl-remove-if-not
-                  (lambda (buf)
-                    (string-match "\\*\\(Apte\\|Apte-Kosh\\|MW\\|Shabdasagara\\|Vacaspatyam\\|Shabdarthakausubha\\|Amarakosha\\)\\*"
-                                 (buffer-name buf)))
-                  (buffer-list))))
+  (let* ((names (mapcar (lambda (entry) (concat "*" (car entry) "*"))
+                        samskritam-ambuda-dict-choices))
+         (buffers (cl-remove-if-not
+                   (lambda (buf)
+                     (member (buffer-name buf) names))
+                   (buffer-list))))
     (if buffers
-        (dolist (buf buffers)
-          (switch-to-buffer buf)))
-      (message "No dictionary buffers found")))
+        (switch-to-buffer (car buffers))
+      (message "No dictionary buffers found"))))
 
-;;;###autoload
 (defun samskritam--jump-to-last-dict-buffer ()
   "Switch to the last active dictionary buffer.
 Return non-nil on success."
@@ -374,7 +369,10 @@ Return non-nil on success."
 (defun samskritam--ambuda-response-text ()
   "Return dictionary result text from the current Ambuda HTML buffer."
   (goto-char (point-min))
-  (when (re-search-forward "^$" nil t)
+  (when (if (and (boundp 'url-http-end-of-headers)
+                 url-http-end-of-headers)
+            (progn (goto-char url-http-end-of-headers) t)
+          (re-search-forward "\r?\n\r?\n" nil t))
     (let* ((dom (libxml-parse-html-region (point) (point-max)))
            (response (dom-by-id dom "dict--response"))
            (items (and response (dom-by-tag response 'li)))
@@ -414,7 +412,7 @@ This function does NOT handle window display."
           (goto-char (point-min))
           ;; Only fetch if definition isn't already in the buffer.
           (if (re-search-forward
-               (format "%s%s$"
+               (format "^%s%s$"
                        (regexp-quote samskritam--delimiter-prefix)
                        (regexp-quote word))
                nil t)
@@ -490,7 +488,6 @@ With PREFIX (for example, `C-u`), prompt for a dictionary to use."
         (samskritam-transient word)
       (message "No word at point."))))
 
-;;;###autoload
 (defun samskritam--lookup-all-dictionaries ()
   "Look up current word in all available dictionaries."
   (interactive)
@@ -511,7 +508,6 @@ With PREFIX (for example, `C-u`), prompt for a dictionary to use."
     (message "No word selected")))
 
 
-;;;###autoload
 (defun samskritam--enter-word-action ()
   "Enter a word and open the dictionary transient."
   (interactive)
@@ -523,13 +519,11 @@ With PREFIX (for example, `C-u`), prompt for a dictionary to use."
 
 
 
-;;;###autoload
 (defun samskritam--toggle-input-method ()
   "Toggle Devanagari input method."
   (interactive)
   (samskritam-toggle-alternative-input-method "devanagari-inscript"))
 
-;;;###autoload
 (defun samskritam--jump-to-word-definition (word)
   "Jump to the definition of WORD in the current dictionary buffer."
   (interactive "sEnter word to jump to: ")
@@ -540,7 +534,6 @@ With PREFIX (for example, `C-u`), prompt for a dictionary to use."
         (message "Found definition for '%s'" word))
     (message "Definition for '%s' not found in current buffer" word)))
 
-;;;###autoload
 (defun samskritam--jump-to-word-definition-complete ()
   "Jump to a word definition using completion from words in the current buffer."
   (interactive)
@@ -552,27 +545,11 @@ With PREFIX (for example, `C-u`), prompt for a dictionary to use."
             (message "No word selected")))
       (message "No word definitions found in current buffer"))))
 
-;;;###autoload
 (defun samskritam--jump-to-word-definition-complete-annotated ()
-  "Jump to a word definition using completion with annotations."
+  "Jump to a word definition using completion from words in the current buffer."
   (interactive)
-  (let ((words (samskritam--extract-words-from-buffer)))
-    (if words
-        (let ((selected-word (completing-read "Jump to word: " words nil t)))
-          (if (not (string-empty-p selected-word))
-              (samskritam--jump-to-word-definition selected-word)
-            (message "No word selected")))
-      (message "No word definitions found in current buffer"))))
+  (samskritam--jump-to-word-definition-complete))
 
-;;;###autoload
-(defun samskritam--create-annotated-completion-table (words)
-  "Create a completion table with annotations for WORDS."
-  (let ((table (make-hash-table :test 'equal)))
-    (dolist (word words)
-      (puthash word (format "%s" word) table))
-    table))
-
-;;;###autoload
 (defun samskritam--quit-dictionary-buffer ()
   "Close the current dictionary buffer window.
 Return to the original buffer and position."
@@ -580,20 +557,20 @@ Return to the original buffer and position."
   (if (derived-mode-p 'samskritam-dictionary-mode)
       (progn
         (when (and samskritam-dictionary-window
-                   (window-live-p samskritam-dictionary-window))
+                   (window-live-p samskritam-dictionary-window)
+                   (not (one-window-p)))
           (delete-window samskritam-dictionary-window))
         (setq samskritam-dictionary-window nil)
         (when (and samskritam-original-window
                    (window-live-p samskritam-original-window))
-          (select-window samskritam-original-window)
-          (when (and samskritam-original-buffer
-                     (buffer-live-p samskritam-original-buffer))
-            (switch-to-buffer samskritam-original-buffer)
-            (when samskritam-original-position
-              (goto-char samskritam-original-position)))))
+          (select-window samskritam-original-window))
+        (when (and samskritam-original-buffer
+                   (buffer-live-p samskritam-original-buffer))
+          (switch-to-buffer samskritam-original-buffer)
+          (when samskritam-original-position
+            (goto-char samskritam-original-position))))
     (message "Not in a dictionary buffer")))
 
-;;;###autoload
 (defun samskritam--extract-words-from-buffer ()
   "Extract all word definitions from the current buffer."
   (let ((words '()))
@@ -681,7 +658,6 @@ Return to the original buffer and position."
 (define-derived-mode samskritam-dictionary-mode fundamental-mode "Samskritam-Dict"
   "Major mode for Samskritam dictionary buffers."
   :group 'samskritam
-  (setq-local transient-current-prefix 'samskritam-navigation-transient)
   ;; Ensure our folding overlays become invisible in this buffer
   (add-to-invisibility-spec 'samskritam-fold)
   (setq-local header-line-format
@@ -768,7 +744,7 @@ Return to the original buffer and position."
     (?ट . "ṭ") (?ठ . "ṭh") (?ड . "ḍ") (?ढ . "ḍh") (?ण . "ṇ")
     (?त . "t") (?थ . "th") (?द . "d") (?ध . "dh") (?न . "n")
     (?प . "p") (?फ . "ph") (?ब . "b") (?भ . "bh") (?म . "m")
-    (?य . "y") (?र . "r") (?ल . "l") (?व . "v")
+    (?य . "y") (?र . "r") (?ल . "l") (?ळ . "ḻ") (?ऴ . "ḻh") (?व . "v")
     (?श . "ś") (?ष . "ṣ") (?स . "s") (?ह . "h")
     (?क़ . "q") (?ख़ . "ḵh") (?ग़ . "ġ") (?ज़ . "z")
     (?ड़ . "ṛ") (?ढ़ . "ṛh") (?फ़ . "f") (?य़ . "ẏ"))
@@ -791,7 +767,7 @@ Return to the original buffer and position."
   "IAST vowels with independent and dependent Devanagari forms.")
 
 (defconst samskritam--iast-consonants
-  '(("ṭh" . "ठ") ("ḍh" . "ढ")
+  '(("ṭh" . "ठ") ("ḍh" . "ढ") ("ḻh" . "ऴ")
     ("kh" . "ख") ("gh" . "घ") ("ch" . "छ") ("jh" . "झ")
     ("th" . "थ") ("dh" . "ध") ("ph" . "फ") ("bh" . "भ")
     ("k" . "क") ("g" . "ग") ("ṅ" . "ङ")
@@ -799,7 +775,7 @@ Return to the original buffer and position."
     ("ṭ" . "ट") ("ḍ" . "ड") ("ṇ" . "ण")
     ("t" . "त") ("d" . "द") ("n" . "न")
     ("p" . "प") ("b" . "ब") ("m" . "म")
-    ("y" . "य") ("r" . "र") ("l" . "ल") ("v" . "व")
+    ("y" . "य") ("r" . "र") ("l" . "ल") ("ḻ" . "ळ") ("v" . "व")
     ("ś" . "श") ("ṣ" . "ष") ("s" . "स") ("h" . "ह"))
   "IAST consonants and their Devanagari forms, longest first.")
 
@@ -809,7 +785,7 @@ Return to the original buffer and position."
 
 (defun samskritam--devanagari-to-iast (text)
   "Transliterate Devanagari TEXT to IAST for DharmaMitra."
-  (let ((result "") pending-consonant)
+  (let (chunks pending-consonant)
     (dolist (character (string-to-list text))
       (let ((consonant (alist-get character
                                   samskritam--devanagari-consonants))
@@ -821,12 +797,12 @@ Return to the original buffer and position."
         (cond
          (consonant
           (when pending-consonant
-            (setq result (concat result "a")))
-          (setq result (concat result consonant)
-                pending-consonant t))
+            (push "a" chunks))
+          (push consonant chunks)
+          (setq pending-consonant t))
          (vowel-sign
-          (setq result (concat result vowel-sign)
-                pending-consonant nil))
+          (push vowel-sign chunks)
+          (setq pending-consonant nil))
          ((eq character ?्)
           (setq pending-consonant nil))
          ((eq character ?़)
@@ -835,92 +811,98 @@ Return to the original buffer and position."
           nil)
          (vowel
           (when pending-consonant
-            (setq result (concat result "a")))
-          (setq result (concat result vowel)
-                pending-consonant nil))
+            (push "a" chunks))
+          (push vowel chunks)
+          (setq pending-consonant nil))
          (other
           (when pending-consonant
-            (setq result (concat result "a")
-                  pending-consonant nil))
-          (setq result (concat result other)))
+            (push "a" chunks)
+            (setq pending-consonant nil))
+          (push other chunks))
          (t
           (when pending-consonant
-            (setq result (concat result "a")
-                  pending-consonant nil))
-          (setq result (concat result (char-to-string character)))))))
+            (push "a" chunks)
+            (setq pending-consonant nil))
+          (push (char-to-string character) chunks)))))
     (when pending-consonant
-      (setq result (concat result "a")))
-    result))
+      (push "a" chunks))
+    (apply #'concat (nreverse chunks))))
 
 (defun samskritam--iast-unit-at (text position table)
   "Return the entry in TABLE matching TEXT at POSITION."
-  (seq-find
-   (lambda (entry)
-     (let ((end (+ position (length (car entry)))))
-       (and (<= end (length text))
-            (string= (car entry) (substring text position end)))))
-   table))
+  (let ((text-len (length text)))
+    (seq-find
+     (lambda (entry)
+       (let* ((unit (car entry))
+              (end (+ position (length unit))))
+         (and (<= end text-len)
+              (eq t (compare-strings unit 0 nil text position end)))))
+     table)))
 
 (defun samskritam--iast-to-devanagari (text)
   "Transliterate IAST TEXT to Devanagari."
-  (setq text (ucs-normalize-NFC-string text))
-  (let ((position 0) (result "") pending-consonant)
-    (while (< position (length text))
-      (let* ((vowel (samskritam--iast-unit-at
+  (setq text (downcase (ucs-normalize-NFC-string text)))
+  (let ((position 0)
+        (text-len (length text))
+        chunks
+        pending-consonant)
+    (while (< position text-len)
+      (let* ((candrabindu-p
+              (and (<= (+ position 2) text-len)
+                   (eq t (compare-strings "m̐" 0 nil text
+                                          position (+ position 2)))))
+             (vowel (samskritam--iast-unit-at
                      text position samskritam--iast-vowels))
-             (consonant (unless (string-prefix-p "m̐" (substring text position))
+             (consonant (unless candrabindu-p
                           (samskritam--iast-unit-at
-                           text position samskritam--iast-consonants)))
-             (remaining (substring text position)))
+                           text position samskritam--iast-consonants))))
         (cond
          (vowel
-          (setq result
-                (concat result
-                        (if pending-consonant
-                            (nth 2 vowel)
-                          (nth 1 vowel)))
-                pending-consonant nil
+          (push (if pending-consonant
+                    (nth 2 vowel)
+                  (nth 1 vowel))
+                chunks)
+          (setq pending-consonant nil
                 position (+ position (length (car vowel)))))
          (consonant
           (when pending-consonant
-            (setq result (concat result "्")))
-          (setq result (concat result (cdr consonant))
-                pending-consonant t
+            (push "्" chunks))
+          (push (cdr consonant) chunks)
+          (setq pending-consonant t
                 position (+ position (length (car consonant)))))
-         ((string-prefix-p "m̐" remaining)
+         (candrabindu-p
           (when pending-consonant
-            (setq result (concat result "्")
-                  pending-consonant nil))
-          (setq result (concat result "ँ")
-                position (+ position 2)))
+            (push "्" chunks)
+            (setq pending-consonant nil))
+          (push "ँ" chunks)
+          (setq position (+ position 2)))
          ((memq (aref text position) '(?ṃ ?ṁ))
           (when pending-consonant
-            (setq result (concat result "्")
-                  pending-consonant nil))
-          (setq result (concat result "ं")
-                position (1+ position)))
+            (push "्" chunks)
+            (setq pending-consonant nil))
+          (push "ं" chunks)
+          (setq position (1+ position)))
          ((eq (aref text position) ?ḥ)
           (when pending-consonant
-            (setq result (concat result "्")
-                  pending-consonant nil))
-          (setq result (concat result "ः")
-                position (1+ position)))
+            (push "्" chunks)
+            (setq pending-consonant nil))
+          (push "ः" chunks)
+          (setq position (1+ position)))
          ((memq (aref text position) '(?' ?’))
           (when pending-consonant
-            (setq result (concat result "्")
-                  pending-consonant nil))
-          (setq result (concat result "ऽ")
-                position (1+ position)))
+            (push "्" chunks)
+            (setq pending-consonant nil))
+          (push "ऽ" chunks)
+          (setq position (1+ position)))
          (t
           (when pending-consonant
-            (setq result (concat result "्")
-                  pending-consonant nil))
-          (setq result
-                (concat result (char-to-string (aref text position)))
-                position (1+ position))))))
+            (push "्" chunks)
+            (setq pending-consonant nil))
+          (push (char-to-string (aref text position)) chunks)
+          (setq position (1+ position))))))
     (when pending-consonant
-      (setq result (concat result "्")))
-    result))
+      (push "्" chunks))
+    (apply #'concat (nreverse chunks))))
 
 (defface samskritam-analysis-form-face
   '((t :inherit font-lock-function-name-face :weight bold))
@@ -958,6 +940,9 @@ Return to the original buffer and position."
 (defvar-local samskritam--analysis-request-buffer nil
   "Live URL retrieval buffer for the current grammar request.")
 
+(defvar-local samskritam--analysis-request-id nil
+  "Unique token identifying the in-flight grammar request.")
+
 (defvar-local samskritam--analysis-timeout-timer nil
   "Timeout timer for the current grammar request.")
 
@@ -971,21 +956,37 @@ Return to the original buffer and position."
   "Return the sentence around point, recognizing Sanskrit punctuation."
   (let ((origin (point)) start end)
     (save-excursion
+      (cond
+       ((and (> origin (point-min))
+             (memq (char-before origin) '(?. ?! ?? ?। ?॥))
+             (or (eolp) (looking-at-p "[ \t]*$")))
+        (skip-chars-backward ".!?।॥")
+        (setq origin (point)))
+       ((and (> origin (point-min))
+             (eq (char-before origin) ?।)
+             (eq (char-after origin) ?।))
+        (skip-chars-backward "।")
+        (setq origin (point))))
+      (goto-char origin)
       (setq start
             (progn
               (if (re-search-backward "[.!?।॥\n]" nil t)
                   (goto-char (match-end 0))
                 (goto-char (point-min)))
-              (skip-chars-forward " \t\n")
+              (skip-chars-forward " \t")
               (point)))
-      (goto-char origin)
+      (goto-char (max origin start))
       (setq end
             (if (re-search-forward "[.!?।॥\n]" nil t)
-                (point)
+                (progn
+                  (unless (eq (char-before) ?\n)
+                    (skip-chars-forward ".!?।॥"))
+                  (point))
               (point-max))))
     (let ((text (string-trim
                  (buffer-substring-no-properties start end))))
-      (unless (string-empty-p text)
+      (unless (or (string-empty-p text)
+                  (string-match-p "\\`[.!?।॥[:space:]]*\\'" text))
         text))))
 
 (defun samskritam--analysis-text-at-point ()
@@ -995,6 +996,8 @@ Return to the original buffer and position."
     (car (pdf-view-active-region-text)))
    ((use-region-p)
     (buffer-substring-no-properties (region-beginning) (region-end)))
+   ((derived-mode-p 'samskritam-analysis-mode)
+    nil)
    (t
     (samskritam--sentence-at-point))))
 
@@ -1010,10 +1013,13 @@ Return to the original buffer and position."
 (defun samskritam--normalize-dharmamitra-response (response &optional script)
   "Normalize a parsed DharmaMitra RESPONSE for Samskritam buffers.
 When SCRIPT is `devanagari', transliterate forms and lemmas for display."
-  (unless (listp response)
+  (unless (and (listp response)
+               (cl-every #'proper-list-p response))
     (error "DharmaMitra returned an unexpected response"))
   (let (sentences tokens notices)
     (dolist (sentence response)
+      (unless (cl-every #'consp sentence)
+        (error "DharmaMitra returned an unexpected response"))
       (let ((sentence-text (alist-get 'sentence sentence))
             (analysis (alist-get 'grammatical_analysis sentence))
             (notice (alist-get 'notice sentence)))
@@ -1102,15 +1108,23 @@ When SCRIPT is `devanagari', transliterate forms and lemmas for display."
   (interactive)
   (backward-button 1 t t))
 
-(defun samskritam--analysis-lookup-token (dictionary)
-  "Look up the current token's lemma in DICTIONARY."
+(defun samskritam--analysis-current-lemma ()
+  "Return the current token's lemma, or signal a user error."
   (let* ((token (samskritam--analysis-current-token))
          (lemma (plist-get token :lemma)))
-    (when (string-empty-p lemma)
+    (when (or (not (stringp lemma)) (string-empty-p lemma))
+      (user-error "DharmaMitra did not return a lemma for this token"))
+    lemma))
+
+(defun samskritam--analysis-lookup-token (dictionary &optional lemma)
+  "Look up LEMMA (or the current token's lemma) in DICTIONARY."
+  (let* ((raw-lemma (or lemma (samskritam--analysis-current-lemma)))
+         (query (string-trim raw-lemma "-+" "-+")))
+    (when (string-empty-p query)
       (user-error "DharmaMitra did not return a lemma for this token"))
     (samskritam--capture-original-context)
     (samskritam--display-dictionary-buffer
-     (samskritam--fetch-definition lemma dictionary))))
+     (samskritam--fetch-definition query dictionary))))
 
 (defun samskritam-analysis-lookup-lemma ()
   "Look up the current token's lemma in the default dictionary."
@@ -1120,10 +1134,12 @@ When SCRIPT is `devanagari', transliterate forms and lemmas for display."
 (defun samskritam-analysis-choose-dictionary ()
   "Choose a dictionary and look up the current token's lemma."
   (interactive)
-  (samskritam--analysis-lookup-token
-   (completing-read "Dictionary: "
-                    (mapcar #'car samskritam-ambuda-dict-choices)
-                    nil t nil nil samskritam-default-dictionary)))
+  (let ((lemma (samskritam--analysis-current-lemma)))
+    (samskritam--analysis-lookup-token
+     (completing-read "Dictionary: "
+                      (mapcar #'car samskritam-ambuda-dict-choices)
+                      nil t nil nil samskritam-default-dictionary)
+     lemma)))
 
 (defun samskritam-analysis-translate-token ()
   "Translate the current analyzed token from Sanskrit."
@@ -1135,14 +1151,15 @@ When SCRIPT is `devanagari', transliterate forms and lemmas for display."
 (defun samskritam-analysis-translate-passage ()
   "Translate the complete passage represented by this analysis buffer."
   (interactive)
+  (unless (and (stringp samskritam-analysis-source-text)
+               (not (string-empty-p samskritam-analysis-source-text)))
+    (user-error "No source passage to translate"))
   (samskritam-translate-from-sanskrit samskritam-analysis-source-text))
 
 (defun samskritam-analysis-copy-lemma ()
   "Copy the current token's lemma to the kill ring."
   (interactive)
-  (let ((lemma (plist-get (samskritam--analysis-current-token) :lemma)))
-    (when (string-empty-p lemma)
-      (user-error "DharmaMitra did not return a lemma for this token"))
+  (let ((lemma (samskritam--analysis-current-lemma)))
     (kill-new lemma)
     (message "Copied lemma: %s" lemma)))
 
@@ -1153,17 +1170,35 @@ When SCRIPT is `devanagari', transliterate forms and lemmas for display."
          (sources (seq-filter
                    (lambda (source)
                      (let ((url (plist-get source :url)))
-                       (and (stringp url) (not (string-empty-p url)))))
+                       (and (stringp url)
+                            (string-match-p "\\`https?://" url))))
                    (plist-get token :sources))))
     (unless sources
       (user-error "No source link is available for this token"))
-    (let* ((choices
+    (let* ((label-counts (make-hash-table :test #'equal))
+           (raw-entries
             (mapcar
              (lambda (source)
-               (cons (or (plist-get source :source)
-                         (plist-get source :url))
-                     (plist-get source :url)))
+               (let* ((name (plist-get source :source))
+                      (url (plist-get source :url))
+                      (label (if (and (stringp name)
+                                      (not (string-empty-p name)))
+                                 name
+                               url)))
+                 (puthash label (1+ (gethash label label-counts 0))
+                          label-counts)
+                 (cons label url)))
              sources))
+           (choices
+            (mapcar
+             (lambda (entry)
+               (let ((label (car entry))
+                     (url (cdr entry)))
+                 (cons (if (> (gethash label label-counts) 1)
+                           (format "%s (%s)" label url)
+                         label)
+                       url)))
+             raw-entries))
            (choice (if (= (length choices) 1)
                        (caar choices)
                      (completing-read "Open source: " choices nil t))))
@@ -1292,6 +1327,29 @@ When SCRIPT is `devanagari', transliterate forms and lemmas for display."
         (goto-char (point-min))
         (forward-button 1 nil nil)))))
 
+(defun samskritam--analysis-in-progress-p ()
+  "Return non-nil when a grammar request is active in the current buffer."
+  (or samskritam--analysis-request-id
+      (buffer-live-p samskritam--analysis-request-buffer)))
+
+(defun samskritam--kill-request-buffer (buffer)
+  "Silently stop and kill URL request BUFFER, following redirects."
+  (let (visited)
+    (while (and (buffer-live-p buffer)
+                (not (memq buffer visited)))
+      (push buffer visited)
+      (let ((next (with-current-buffer buffer
+                    (and (boundp 'url-redirect-buffer)
+                         url-redirect-buffer)))
+            (proc (get-buffer-process buffer)))
+        (when proc
+          (set-process-query-on-exit-flag proc nil)
+          (delete-process proc))
+        (let ((kill-buffer-query-functions nil))
+          (when (buffer-live-p buffer)
+            (kill-buffer buffer)))
+        (setq buffer next)))))
+
 (defun samskritam--analysis-response-body ()
   "Parse the JSON body in the current URL response buffer."
   (goto-char (point-min))
@@ -1300,15 +1358,27 @@ When SCRIPT is `devanagari', transliterate forms and lemmas for display."
       (goto-char url-http-end-of-headers)
     (unless (re-search-forward "\r?\n\r?\n" nil t)
       (error "DharmaMitra returned a malformed HTTP response")))
-  (json-parse-buffer :object-type 'alist
-                     :array-type 'list
-                     :null-object nil
-                     :false-object nil))
+  (if (and (fboundp 'json-parse-buffer)
+           (or (not (fboundp 'json-available-p))
+               (json-available-p)))
+      (json-parse-buffer :object-type 'alist
+                         :array-type 'list
+                         :null-object nil
+                         :false-object nil)
+    (let ((json-object-type 'alist)
+          (json-array-type 'list)
+          (json-null nil)
+          (json-false nil))
+      (json-read-from-string
+       (decode-coding-string
+        (buffer-substring-no-properties (point) (point-max))
+        'utf-8)))))
 
 (defun samskritam--analysis-response-callback
-    (status result-buffer cache-key script)
+    (status result-buffer cache-key script &optional request-id)
   "Handle DharmaMitra response STATUS for RESULT-BUFFER and CACHE-KEY.
-SCRIPT determines the output script used for forms and lemmas."
+SCRIPT determines the output script used for forms and lemmas.
+REQUEST-ID identifies the originating request across HTTP redirects."
   (let ((response-buffer (current-buffer))
         (http-status
          (and (boundp 'url-http-response-status)
@@ -1316,11 +1386,14 @@ SCRIPT determines the output script used for forms and lemmas."
     (unwind-protect
         (when (buffer-live-p result-buffer)
           (with-current-buffer result-buffer
-            (when (eq samskritam--analysis-request-buffer response-buffer)
+            (when (if request-id
+                      (eq samskritam--analysis-request-id request-id)
+                    (eq samskritam--analysis-request-buffer response-buffer))
               (when (timerp samskritam--analysis-timeout-timer)
                 (cancel-timer samskritam--analysis-timeout-timer))
               (setq samskritam--analysis-timeout-timer nil
-                    samskritam--analysis-request-buffer nil)
+                    samskritam--analysis-request-buffer nil
+                    samskritam--analysis-request-id nil)
               (let ((request-error (plist-get status :error)))
                 (cond
                  (request-error
@@ -1347,18 +1420,14 @@ SCRIPT determines the output script used for forms and lemmas."
                       result-buffer
                       (format "Could not read DharmaMitra response: %s"
                               (error-message-string err)))))))))))
-      (when (buffer-live-p response-buffer)
-        (kill-buffer response-buffer)))))
+      (samskritam--kill-request-buffer response-buffer))))
 
-(defun samskritam--analysis-timeout (result-buffer request-buffer)
-  "Stop REQUEST-BUFFER after timeout and update RESULT-BUFFER."
+(defun samskritam--analysis-timeout (result-buffer request-id)
+  "Stop the timed-out request REQUEST-ID and update RESULT-BUFFER."
   (when (buffer-live-p result-buffer)
     (with-current-buffer result-buffer
-      (when (eq samskritam--analysis-request-buffer request-buffer)
-        (setq samskritam--analysis-request-buffer nil
-              samskritam--analysis-timeout-timer nil)
-        (when (buffer-live-p request-buffer)
-          (kill-buffer request-buffer))
+      (when (eq samskritam--analysis-request-id request-id)
+        (samskritam--stop-analysis-request)
         (samskritam--render-analysis-error
          result-buffer
          (format "DharmaMitra analysis timed out after %d seconds"
@@ -1372,6 +1441,7 @@ SCRIPT determines the output script used for forms and lemmas."
          (request-text (if (eq script 'devanagari)
                            (samskritam--devanagari-to-iast text)
                          text))
+         (request-id (cons nil nil))
          (url-request-method "POST")
          (url-request-extra-headers
           '(("Content-Type" . "application/json; charset=utf-8")
@@ -1384,38 +1454,59 @@ SCRIPT determines the output script used for forms and lemmas."
               ("human_readable_tags" . t)
               ("grammar_type" . ,samskritam-dharmamitra-grammar-style)))
            'utf-8))
-         (request-buffer
-          (url-retrieve samskritam-dharmamitra-endpoint
-                        #'samskritam--analysis-response-callback
-                        (list buffer cache-key script)
-                        t t)))
+         request-buffer)
+    ;; Record request identity before `url-retrieve' so synchronous callbacks
+    ;; and HTTP redirects are both recognized.
+    (with-current-buffer buffer
+      (setq samskritam--analysis-request-id request-id
+            samskritam--analysis-request-buffer nil))
+    (condition-case err
+        (setq request-buffer
+              (url-retrieve samskritam-dharmamitra-endpoint
+                            #'samskritam--analysis-response-callback
+                            (list buffer cache-key script request-id)
+                            t t))
+      (error
+       (with-current-buffer buffer
+         (when (eq samskritam--analysis-request-id request-id)
+           (setq samskritam--analysis-request-id nil)))
+       (samskritam--render-analysis-error
+        buffer
+        (format "Could not start the DharmaMitra request: %s"
+                (error-message-string err)))
+       (user-error "Could not start the DharmaMitra request: %s"
+                   (error-message-string err))))
     (unless (bufferp request-buffer)
+      (with-current-buffer buffer
+        (when (eq samskritam--analysis-request-id request-id)
+          (setq samskritam--analysis-request-id nil)))
       (samskritam--render-analysis-error
        buffer "Could not start the DharmaMitra request")
       (user-error "Could not start the DharmaMitra request"))
     (with-current-buffer buffer
-      (setq samskritam--analysis-request-buffer request-buffer
-            samskritam--analysis-timeout-timer
-            (run-at-time samskritam-dharmamitra-timeout nil
-                         #'samskritam--analysis-timeout
-                         buffer request-buffer)))))
+      (when (eq samskritam--analysis-request-id request-id)
+        (setq samskritam--analysis-request-buffer request-buffer
+              samskritam--analysis-timeout-timer
+              (run-at-time samskritam-dharmamitra-timeout nil
+                           #'samskritam--analysis-timeout
+                           buffer request-id))))))
 
 (defun samskritam--stop-analysis-request ()
   "Release the current analysis buffer's pending request and timer."
   (let ((request-buffer samskritam--analysis-request-buffer)
         (timer samskritam--analysis-timeout-timer))
     ;; Detach first so a late callback cannot render a canceled request.
-    (setq samskritam--analysis-request-buffer nil
+    (setq samskritam--analysis-request-id nil
+          samskritam--analysis-request-buffer nil
           samskritam--analysis-timeout-timer nil)
     (when (timerp timer)
       (cancel-timer timer))
-    (when (buffer-live-p request-buffer)
-      (kill-buffer request-buffer))))
+    (samskritam--kill-request-buffer request-buffer)))
 
 (defun samskritam-cancel-analysis ()
   "Cancel the in-progress DharmaMitra request in this analysis buffer."
   (interactive)
-  (unless (buffer-live-p samskritam--analysis-request-buffer)
+  (unless (samskritam--analysis-in-progress-p)
     (user-error "No grammar request is in progress"))
   (samskritam--stop-analysis-request)
   (samskritam--render-analysis-error (current-buffer)
@@ -1426,14 +1517,16 @@ SCRIPT determines the output script used for forms and lemmas."
   (interactive)
   (unless (derived-mode-p 'samskritam-analysis-mode)
     (user-error "Not in a Samskritam analysis buffer"))
+  (unless (and (stringp samskritam-analysis-source-text)
+               (not (string-empty-p samskritam-analysis-source-text)))
+    (user-error "No source text to analyze"))
   (when (and samskritam-dharmamitra-max-characters
              (> (length samskritam-analysis-source-text)
                 samskritam-dharmamitra-max-characters))
     (user-error "Analysis text exceeds the %d character limit"
                 samskritam-dharmamitra-max-characters))
   (samskritam--confirm-dharmamitra-request)
-  (when (buffer-live-p samskritam--analysis-request-buffer)
-    (samskritam-cancel-analysis))
+  (samskritam--stop-analysis-request)
   (setq samskritam--analysis-cache-key
         (samskritam--analysis-cache-key samskritam-analysis-source-text))
   (remhash samskritam--analysis-cache-key samskritam--analysis-cache)
@@ -1467,8 +1560,7 @@ SCRIPT determines the output script used for forms and lemmas."
     ("T" "Translate passage" samskritam-analysis-translate-passage)
     ("g" "Analyze again" samskritam-analysis-refresh)
     ("x" "Cancel request" samskritam-cancel-analysis
-     :inapt-if-not
-     (lambda () (buffer-live-p samskritam--analysis-request-buffer)))
+     :inapt-if-not samskritam--analysis-in-progress-p)
     ("b" "Back to source" samskritam-analysis-back-to-source)
     ("q" "Quit analysis" samskritam-analysis-quit)]])
 
@@ -1520,14 +1612,12 @@ neither is available, prompt for text.  Requests are asynchronous."
   (interactive)
   (let* ((source-buffer (current-buffer))
          (source-position (point))
-         (source-marker (copy-marker (point)))
          (text (string-trim
                 (or text
                     (samskritam--analysis-text-at-point)
                     (read-string "Sanskrit text to analyze: "))))
          (cache-key (samskritam--analysis-cache-key text))
-         (cached (gethash cache-key samskritam--analysis-cache))
-         (buffer (get-buffer-create "*Samskritam Grammar*")))
+         (cached (gethash cache-key samskritam--analysis-cache)))
     (when (string-empty-p text)
       (user-error "No Sanskrit text to analyze"))
     (when (and samskritam-dharmamitra-max-characters
@@ -1536,21 +1626,23 @@ neither is available, prompt for text.  Requests are asynchronous."
                   samskritam-dharmamitra-max-characters))
     (unless cached
       (samskritam--confirm-dharmamitra-request))
-    (with-current-buffer buffer
-      (unless (derived-mode-p 'samskritam-analysis-mode)
-        (samskritam-analysis-mode))
-      (samskritam--stop-analysis-request)
-      (setq samskritam-analysis-source-text text
-            samskritam-analysis-source-marker source-marker
-            samskritam--analysis-cache-key cache-key
-            samskritam--analysis-request-buffer nil
-            samskritam--analysis-timeout-timer nil))
-    (set-marker source-marker source-position source-buffer)
-    (if cached
-        (samskritam--render-analysis buffer cached)
-      (samskritam--render-analysis-loading buffer text)
-      (samskritam--start-analysis-request buffer text cache-key))
-    (pop-to-buffer buffer)))
+    (let ((buffer (get-buffer-create "*Samskritam Grammar*"))
+          (source-marker (with-current-buffer source-buffer
+                           (copy-marker source-position))))
+      (with-current-buffer buffer
+        (unless (derived-mode-p 'samskritam-analysis-mode)
+          (samskritam-analysis-mode))
+        (samskritam--stop-analysis-request)
+        (when (markerp samskritam-analysis-source-marker)
+          (set-marker samskritam-analysis-source-marker nil))
+        (setq samskritam-analysis-source-text text
+              samskritam-analysis-source-marker source-marker
+              samskritam--analysis-cache-key cache-key))
+      (if cached
+          (samskritam--render-analysis buffer cached)
+        (samskritam--render-analysis-loading buffer text)
+        (samskritam--start-analysis-request buffer text cache-key))
+      (pop-to-buffer buffer))))
 
 (defun samskritam--set-default-dictionary-action ()
   "Prompt for and set the default dictionary."
@@ -1743,14 +1835,11 @@ Capture the word at point for context."
   (dolist (config samskritam-alternative-input-methods)
     (let ((method (car config)))
       (define-key samskritam-mode-map (cdr config)
-                  `(lambda (&optional arg interactive)
-                     ,(concat "Behaves similar to `toggle-input-method', but uses \""
-                              method "\" instead of `default-input-method'")
-                     (interactive "P\np")
-                     (samskritam-toggle-alternative-input-method
-                      ,method arg interactive))))))
+                  (lambda (&optional arg interactive)
+                    (interactive "P\np")
+                    (samskritam-toggle-alternative-input-method
+                     method arg interactive))))))
 
-;;;###autoload
 (defun samskritam--display-dictionary-buffer (buffer)
   "Display BUFFER in a dedicated, reusable dictionary window."
   (when buffer
